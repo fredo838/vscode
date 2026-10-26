@@ -719,6 +719,23 @@ export class SessionPermissionManager extends Disposable {
 	}
 
 	/**
+	 * Judges a shell command a client runs itself the way {@link getAutoApproval} judges a built-in
+	 * shell tool's (`vscode/evaluateShellCommand`): the chat's deny rules, then its shell allow rules
+	 * and the files the command redirects into, within the chat's working directories.
+	 */
+	async evaluateShellCommand(command: string, shellLanguage: 'bash' | 'powershell', chat: ProtocolURI): Promise<CommandApprovalResult | 'disabled'> {
+		if (this._configService.getRootValue(platformRootSchema, AgentHostTerminalAutoApproveEnabledConfigKey) === false) {
+			return 'disabled';
+		}
+		const event: IToolApprovalEvent = { toolCallId: '', session: URI.parse(chat), permissionKind: AgentPermissionKind.Shell, toolInput: command, shellLanguage };
+		if (await this.isDeniedByPermissions(event, chat)) {
+			return 'denied';
+		}
+		const workingDirectories = getEffectiveWorkingDirectories(this._stateManager, chat)?.map(d => URI.parse(d));
+		return this._evaluateShellAutoApproval(event, workingDirectories, chat);
+	}
+
+	/**
 	 * Checks whether a shell write-redirection destination (e.g. the `out.txt`
 	 * in `echo hi > out.txt`) should be auto-approved by reusing the same
 	 * rules that govern write tool calls: the destination must resolve to a
