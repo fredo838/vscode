@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
@@ -39,10 +39,23 @@ if [[ "$OSTYPE" == "darwin"* && -z "${NODE_EXTRA_CA_CERTS:-}" ]]; then
 	fi
 fi
 
+# The repository installs with pnpm (npm and yarn are refused); use the version package.json pins.
+PNPM_VERSION="$(node -p 'require("./package.json").packageManager?.split("@")[1] ?? ""')"
+if [[ -z "$PNPM_VERSION" ]]; then
+	echo "error: package.json does not pin pnpm in its packageManager field" >&2
+	exit 1
+fi
+if [[ "$(pnpm -v 2>/dev/null)" != "$PNPM_VERSION" ]]; then
+	echo "Installing pnpm $PNPM_VERSION into $NODE_DIR..."
+	npm install -g --prefix "$NODE_DIR" "pnpm@$PNPM_VERSION"
+fi
+
 node -v
-npm install "$@"
-npm run compile
-npm run electron
+pnpm -v
+# A node_modules left by an earlier npm install is replaced without an interactive prompt.
+pnpm install --config.confirmModulesPurge=false "$@"
+pnpm run compile
+pnpm run electron
 
 # Electron's setuid sandbox helper must be owned by root with mode 4755,
 # but npm/electron always extracts it owned by the current user.
