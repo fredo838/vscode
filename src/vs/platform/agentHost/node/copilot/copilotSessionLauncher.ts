@@ -28,7 +28,8 @@ import { AGENT_HOST_FILE_SCHEME } from '../../common/agentPluginManager.js';
 import type { IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
 import { getByokLmSelectionModelId, isByokLmAgentModelId, resolveByokLmEnablement, type IByokLmModelInfo } from '../../common/agentHostByokLm.js';
 import { LOCAL_MODEL_SENTINEL_PROVIDER_NAME } from '../../common/localModel.js';
-import { AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostByokModelsEnabledConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostHooksEnabledConfigKey, AgentHostMcpConnectorsEnabledConfigKey, AgentHostMcpSkillsEnabledConfigKey, AgentHostTelemetryLevelConfigKey, AgentHostWorkspaceTrustConfigKey, agentHostConfigValueToTelemetryLevel, platformRootSchema, type AgentHostMcpServers, type IAgentHostWorkspaceTrust } from '../../common/agentHostSchema.js';
+import { AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostByokModelsEnabledConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostHooksEnabledConfigKey, AgentHostMcpConnectorsEnabledConfigKey, AgentHostMcpSkillsEnabledConfigKey, AgentHostTelemetryLevelConfigKey, AgentHostWorkspaceTrustConfigKey, agentHostConfigValueToTelemetryLevel, platformRootSchema, platformSessionSchema, type AgentHostMcpServers, type IAgentHostWorkspaceTrust } from '../../common/agentHostSchema.js';
+import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
 import { isAgentHostWorkspaceTrusted } from '../../common/agentHostWorkspaceTrust.js';
 import { Promises } from '../../../../base/node/pfs.js';
 import { isWorktreeUnderRepository } from '../../common/worktreePaths.js';
@@ -392,6 +393,8 @@ export interface ICopilotSessionRuntime {
 	 * its restored mode. The runtime may refuse the mode, so the opened session's result decides what was applied.
 	 */
 	readonly resolveInitialPermissionMode?: () => PermissionMode | undefined;
+	/** Receives the tools the launch removed for the chat's `permissions.deny`, so a later change can be detected. */
+	readonly setDeniedTools?: (deniedTools: readonly string[]) => void;
 	readonly onSessionEvent?: (event: SessionEvent) => void;
 	/** Chat channel that owns this session's turns, used to attribute terminal claims. */
 	readonly chatUri: URI;
@@ -802,6 +805,36 @@ function getToolFilterOverride(value: string | readonly string[] | undefined, fi
 		logService.info(`[Copilot:${sessionId}] Applying '${field}' capability override for '${modelId}': ${patterns.join(', ')}`);
 	}
 	return patterns;
+}
+
+/** Permission rule kinds that name a kind of access rather than a tool. */
+const PERMISSION_RULE_KINDS = new Set(['Shell', 'Mcp', 'WebFetch', 'Read', 'Edit']);
+
+/**
+ * The tools the chat's effective `permissions.deny` (chat, spawning chats,
+ * session, host) denies outright: rules that are a bare tool name, such as
+ * `bash`. The launcher removes them from the runtime like an `excludedTools`
+ * override, so the model never sees them; a change mid-session relaunches the
+ * runtime at the next turn boundary. Narrower rules (`Shell(rm *)`,
+ * `Read(...)`, `Mcp(server)`) and bare kinds (`Shell`) stay with the host's
+ * approval-time check, since removing a tool for them would take away more
+ * than the rule denies.
+ */
+export function getSessionDeniedTools(configurationService: Pick<IAgentConfigurationService, 'getChatEffectiveValue'>, session: URI, chat: URI): string[] {
+	const permissions = configurationService.getChatEffectiveValue({ session: session.toString(), chat: chat.toString() }, platformSessionSchema, SessionConfigKey.Permissions);
+	const rules = isStringArray(permissions?.deny) ? permissions.deny.map(rule => rule.trim()) : [];
+	return [...new Set(rules.filter(rule => /^[\w.-]+$/.test(rule) && !PERMISSION_RULE_KINDS.has(rule)))];
+}
+
+/**
+ * Adds the session's denied tools to an `excludedTools` override. Returns the
+ * override unchanged when nothing is denied, so an unset filter stays unset.
+ */
+export function withDeniedTools(excludedTools: string[] | undefined, deniedTools: readonly string[]): string[] | undefined {
+	if (deniedTools.length === 0) {
+		return excludedTools;
+	}
+	return [...new Set([...(excludedTools ?? []), ...deniedTools])];
 }
 
 export function getCopilotContextTier(model: ModelSelection | undefined, longContextWindow?: number, freeLongContext?: boolean): NonNullable<CreateSessionOptions['inference']>['contextTier'] {
@@ -1790,7 +1823,15 @@ export class CopilotSessionLauncher implements ICopilotSessionLauncher {
 			this._logService.warn(`[Copilot:${plan.sessionId}] Ignoring unusable 'excludedTools' capability override for '${modelId}'; expected an array of tool patterns`);
 		});
 		const availableTools = getToolFilterOverride(availableToolsOverride, 'availableTools', modelId, this._logService, plan.sessionId);
-		const excludedTools = getToolFilterOverride(excludedToolsOverride, 'excludedTools', modelId, this._logService, plan.sessionId);
+		const deniedTools = getSessionDeniedTools(this._configurationService, runtime.launchOwner, runtime.chatUri);
+		if (deniedTools.length > 0) {
+			this._logService.info(`[Copilot:${plan.sessionId}] Excluding tools denied by the session's permissions: ${deniedTools.join(', ')}`);
+		}
+		runtime.setDeniedTools?.(deniedTools);
+		const excludedTools = withDeniedTools(
+			getToolFilterOverride(excludedToolsOverride, 'excludedTools', modelId, this._logService, plan.sessionId),
+			deniedTools,
+		);
 		// Allow-list by default: a runtime built-in that is not in the host's list stays off until adopted.
 		// `run_program` is adopted only for the opt-in; an explicit per-model filter still decides on its own.
 		const sdkAvailableTools = toSdkToolFilterPatterns(availableTools) ?? [

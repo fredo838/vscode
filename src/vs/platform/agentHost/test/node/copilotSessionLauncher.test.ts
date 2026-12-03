@@ -53,6 +53,7 @@ import { toCopilotWorkspace } from '../../node/copilot/copilotWorkspace.js';
 import { COPILOT_DEFAULT_AVAILABLE_TOOLS } from '../../node/copilot/copilotBuiltinToolAllowlist.js';
 import { ActiveClientToolSet } from '../../node/activeClientState.js';
 import { AgentConfigurationService, IAgentConfigurationService } from '../../node/agentConfigurationService.js';
+import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
 import { AgentHostStateManager, creationTimeChatStorageResource, IAgentHostStateManager } from '../../node/agentHostStateManager.js';
 import { AgentHostManagedSettingsService, IAgentHostManagedSettingsService } from '../../node/agentHostManagedSettingsService.js';
 import { ByokLmBridgeRegistry, IByokLmBridgeRegistry } from '../../node/byokLmBridgeRegistry.js';
@@ -71,7 +72,7 @@ import { ISessionSandboxPathService } from '../../node/sessionSandboxPathService
 import { IWorkspaceSandboxPathService, WorkspaceSandboxPathService } from '../../node/workspaceSandboxPathService.js';
 import { AgentHostStorageService } from '../../node/agentHostStorageService.js';
 import type { SandboxConfig, SandboxNetworkPolicy } from '../../node/copilot/sandboxConfigForSdk.js';
-import { composeByokSessionConfig, CopilotSessionLauncher, filterClientToolNames, findLocalModelDirectFamily, getCopilotAgentCustomization, getCopilotAgentSelection, getCopilotAgentSelectionName, getCopilotAutoTier, getCopilotCustomAgents, getCopilotRuntimeWorkingDirectory, getCopilotReasoningEffort, getCopilotWorkingDirectoryTrust, isCopilotReasoningEffort, mergeByokSessionConfig, synthesizeByokSessionConfig, withLocalModelSessionConfig, normalizeToolFilterPatterns, resolveConfiguredReasoningEffortOverride, resolveCopilotAutoTier, resolveCopilotReasoningEffort, toSdkToolFilterPatterns, type CopilotSessionLaunchPlan, type IActiveClientSnapshot, type ICopilotClientToolConfiguration, type ICopilotSessionRuntime } from '../../node/copilot/copilotSessionLauncher.js';
+import { composeByokSessionConfig, CopilotSessionLauncher, filterClientToolNames, findLocalModelDirectFamily, getCopilotAgentCustomization, getCopilotAgentSelection, getCopilotAgentSelectionName, getCopilotAutoTier, getCopilotCustomAgents, getCopilotRuntimeWorkingDirectory, getCopilotReasoningEffort, getCopilotWorkingDirectoryTrust, isCopilotReasoningEffort, mergeByokSessionConfig, synthesizeByokSessionConfig, withLocalModelSessionConfig, normalizeToolFilterPatterns, resolveConfiguredReasoningEffortOverride, resolveCopilotAutoTier, resolveCopilotReasoningEffort, getSessionDeniedTools, toSdkToolFilterPatterns, withDeniedTools, type CopilotSessionLaunchPlan, type IActiveClientSnapshot, type ICopilotClientToolConfiguration, type ICopilotSessionRuntime } from '../../node/copilot/copilotSessionLauncher.js';
 import { getSdkCustomAgentName } from '../../node/copilot/copilotPluginConverters.js';
 import { createUnmanagedCopilotSettings } from './copilotTestEvents.js';
 import { buildChatUri, buildDefaultChatUri, ROOT_STATE_URI, SessionStatus } from '../../common/state/sessionState.js';
@@ -2011,6 +2012,7 @@ suite('CopilotSessionLauncher BYOK proxy lifecycle', () => {
 		services.set(IAgentConfigurationService, {
 			_serviceBrand: undefined,
 			getRootValue: (_schema: unknown, key: string) => key === AgentHostByokModelsEnabledConfigKey ? byokModelsEnabled : undefined,
+			getChatEffectiveValue: () => undefined,
 		} as unknown as IAgentConfigurationService);
 		// The launcher's other dependencies are unused by the BYOK path and
 		// resolve to `undefined` under the non-strict InstantiationService.
@@ -2761,6 +2763,48 @@ suite('CopilotSessionLauncher shared session config', () => {
 			pluginDirectories: [pluginDirectory.fsPath],
 		})));
 		assert.strictEqual(byokResolutions, 2);
+	});
+
+	test('excludes the tools the session permissions deny on create and resume', async () => {
+		const configs: (CreateSessionOptions | ResumeSessionOptions)[] = [];
+		const session = {
+			sessionId: 'denied-session',
+			on: () => () => { },
+			disconnect: async () => { },
+			rpc: { agent: emptyAgentCatalog, options: { update: async () => ({ success: true }) } },
+		} as unknown as CopilotSession;
+		const client = {
+			createSession: async (config: CreateSessionOptions) => { configs.push(config); reportManagedSettings(config); return session; },
+			resumeSession: async (_id: string, config: ResumeSessionOptions) => { configs.push(config); reportManagedSettings(config); return session; },
+			rpc: { managedSettings: createUnmanagedCopilotSettings(), sandbox: { proxyCa: new class extends mock<CopilotClient['rpc']['sandbox']['proxyCa']>() { }, getHostSupport: async () => ({ supported: true, capabilities: [] }) } },
+		} as unknown as CopilotClient;
+		const launcher = createTestLauncher(undefined, {
+			[CopilotCliConfigKey.ModelCapabilityOverrides]: { '*': { excludedTools: ['powershell'] } },
+		}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+			[SessionConfigKey.Permissions]: { allow: ['view'], deny: ['bash', 'powershell', 'bash', 'Shell(rm *)'] },
+		});
+		launcher.resolveByokSessionConfig = async () => ({ providers: [], models: [] });
+		const basePlan = {
+			client, sessionId: 'denied-session', workingDirectory: testWorkingDirectory, resolvedAgentName: undefined,
+			snapshot: { discoveredAgents: [], additionalRootInstructions: [], tools: [], plugins: [], mcpServers: {} },
+			activeClientToolSet: new ActiveClientToolSet(), shellManager: undefined,
+			githubCredentials: CopilotGitHubSessionCredentials.fromToken('token'),
+		};
+		const reported: (readonly string[])[] = [];
+		for (const plan of [
+			{ ...basePlan, kind: 'create' as const, model: undefined },
+			{ ...basePlan, kind: 'resume' as const, fallback: { model: undefined } },
+		]) {
+			const wrapper = await launcher.launch(plan, { ...testRuntime, setDeniedTools: deniedTools => reported.push(deniedTools) });
+			wrapper.dispose();
+		}
+		assert.deepStrictEqual({
+			excludedTools: configs.map(config => config.tools?.excludedTools),
+			reported,
+		}, {
+			excludedTools: [0, 1].map(() => ['powershell', 'bash', ...defaultDisabledTools, `builtin:${SEMANTIC_SEARCH_TOOL_NAME}`]),
+			reported: [['bash', 'powershell'], ['bash', 'powershell']],
+		});
 	});
 
 	test('derives explicit MCP registration from client metadata rather than cwd equality', () => {
@@ -4444,6 +4488,30 @@ suite('filterClientToolNames', () => {
 	});
 });
 
+suite('withDeniedTools', () => {
+
+	ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('keeps the configured filter when nothing is denied and merges denied tools otherwise', () => {
+		assert.deepStrictEqual({
+			none: withDeniedTools(undefined, []),
+			configured: withDeniedTools(['mcp:*'], []),
+			deniedOnly: withDeniedTools(undefined, ['bash']),
+			merged: withDeniedTools(['bash', 'mcp:*'], ['bash', 'local_shell']),
+		}, {
+			none: undefined,
+			configured: ['mcp:*'],
+			deniedOnly: ['bash'],
+			merged: ['bash', 'mcp:*', 'local_shell'],
+		});
+	});
+
+	test('getSessionDeniedTools keeps only deny rules that name a whole tool', () => {
+		const configurationService = { getChatEffectiveValue: () => ({ allow: [], deny: ['', ' bash ', 'bash', 'view', 'Shell', 'Shell(rm *)', 'Read(/etc/**)', 'Mcp(github)', '*', 'mcp:*'] }) } as unknown as Pick<IAgentConfigurationService, 'getChatEffectiveValue'>;
+		assert.deepStrictEqual(getSessionDeniedTools(configurationService, testRuntime.launchOwner, testRuntime.chatUri), ['bash', 'view']);
+	});
+});
+
 /**
  * A resumed session keeps the effort the runtime journaled unless an override is
  * configured; `_createSession` resolves the full effort for a create.
@@ -4495,6 +4563,7 @@ suite('CopilotSessionLauncher resume config', () => {
 		services.set(IAgentConfigurationService, {
 			_serviceBrand: undefined,
 			getRootValue: (_schema: unknown, key: string) => values[key as keyof typeof values],
+			getChatEffectiveValue: () => undefined,
 		} as unknown as IAgentConfigurationService);
 		if (fileContents !== undefined) {
 			services.set(IFileService, upcastPartial<IFileService>({
@@ -4530,7 +4599,7 @@ suite('CopilotSessionLauncher resume config', () => {
 			fallback: { model },
 			...planOverrides,
 		};
-		const runtime = { createClientSdkTools, createServerSdkTools: () => [], ...runtimeOverrides };
+		const runtime = { chatUri: testRuntime.chatUri, launchOwner: testRuntime.launchOwner, createClientSdkTools, createServerSdkTools: () => [], ...runtimeOverrides };
 		return (await (launcher as unknown as { _buildSessionConfig(plan: unknown, runtime: unknown, onManagedSettingsResolved: () => void): Promise<{ config: ResumeSessionOptions }> })._buildSessionConfig(plan, runtime, () => { })).config;
 	}
 
@@ -4736,7 +4805,7 @@ suite('CopilotSessionLauncher resume config', () => {
 			shellManager: undefined,
 			githubCredentials: CopilotGitHubSessionCredentials.fromToken('token'),
 			...plan,
-		}, { createClientSdkTools: () => [], createServerSdkTools: () => [] }, () => { })).config;
+		}, { chatUri: testRuntime.chatUri, launchOwner: testRuntime.launchOwner, createClientSdkTools: () => [], createServerSdkTools: () => [] }, () => { })).config;
 		const configs = {
 			create: await build({ kind: 'create', model: { id: 'vscode-on-device/mai-code-1.1-flash' }, localModelProvider: provider }),
 			resume: await build({ kind: 'resume', fallback: { model: { id: 'auto' } }, localModelProvider: provider }),
@@ -4768,6 +4837,8 @@ suite('CopilotSessionLauncher resume config', () => {
 			fallback: { model: { id: 'gpt-5' } },
 			isEphemeral,
 		}, {
+			chatUri: testRuntime.chatUri,
+			launchOwner: testRuntime.launchOwner,
 			createClientSdkTools: () => [],
 			createServerSdkTools: () => [],
 			createComputerUseActivationTools: async () => { offers++; return [activationTool]; },
@@ -4996,6 +5067,8 @@ suite('CopilotSessionLauncher resume config', () => {
 				githubCredentials: CopilotGitHubSessionCredentials.fromToken('token'),
 				fallback: { model: undefined },
 			}, {
+				chatUri: testRuntime.chatUri,
+				launchOwner: testRuntime.launchOwner,
 				createClientSdkTools: (_toolSearchActive: boolean, _hostToolNames?: ReadonlySet<string>, withheldToolNames?: ReadonlySet<string>) => {
 					withheld.push(withheldToolNames && [...withheldToolNames]);
 					return [];
@@ -5052,6 +5125,8 @@ suite('CopilotSessionLauncher resume config', () => {
 				githubCredentials: CopilotGitHubSessionCredentials.fromToken('token'),
 				fallback: { model: undefined },
 			}, {
+				chatUri: testRuntime.chatUri,
+				launchOwner: testRuntime.launchOwner,
 				createClientSdkTools: () => [],
 				configureClientTools: () => { },
 				createServerSdkTools: () => [],

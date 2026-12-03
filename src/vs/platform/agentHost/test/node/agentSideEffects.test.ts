@@ -6400,7 +6400,7 @@ suite('AgentSideEffects', () => {
 				agent.fireProgress({
 					kind: 'pending_confirmation', chat: URI.parse(defaultChatUri),
 					state: { status: ToolCallStatus.PendingConfirmation, toolCallId: 'fast-tool', toolName: 'bode_browser_act', displayName: 'bode_browser_act', invocationMessage: 'Run MCP tool client__bode_browser_act', confirmationTitle: 'Allow?' },
-					permissionKind: 'mcp', permissionPath: undefined,
+					permissionKind: AgentPermissionKind.Mcp, permissionPath: undefined,
 				});
 				await response.p;
 				assert.deepStrictEqual(agent.respondToPermissionCalls, [{ requestId: 'fast-tool', approved: completed }]);
