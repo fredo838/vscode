@@ -101,6 +101,7 @@ export interface IFilesConfiguration extends PlatformIFilesConfiguration, IWorkb
 		enableUndo: boolean;
 		confirmUndo: UndoConfirmLevel;
 		expandSingleFolderWorkspaces: boolean;
+		expandAddedFolders: boolean;
 		sortOrder: SortOrder;
 		sortOrderLexicographicOptions: LexicographicOptions;
 		sortOrderReverse: boolean;
