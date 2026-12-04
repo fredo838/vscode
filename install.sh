@@ -4,20 +4,31 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-# Use a repo-local Node matching .nvmrc, downloading it on first use.
+# On Apple Silicon a shell running under Rosetta (an x86_64 terminal, or the
+# integrated terminal of an earlier x86_64 build of this very app) makes
+# `uname -m` report x86_64, so everything below -- Node, native modules,
+# Electron -- would be installed as x86_64 and run emulated. Re-run natively.
+if [[ "$(uname -s)" == "Darwin" && "$(sysctl -n sysctl.proc_translated 2>/dev/null)" == "1" ]]; then
+	echo "Running under Rosetta; re-running install.sh natively as arm64..."
+	exec arch -arm64 /bin/bash "${BASH_SOURCE[0]}" "$@"
+fi
+
+case "$(uname -s)" in
+	Darwin) NODE_OS=darwin ;;
+	Linux) NODE_OS=linux ;;
+	*) echo "error: unsupported OS $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+	arm64|aarch64) NODE_ARCH=arm64 ;;
+	x86_64) NODE_ARCH=x64 ;;
+	*) echo "error: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+# Use a repo-local Node matching .nvmrc and the host architecture,
+# (re)downloading it when either doesn't match.
 NODE_VERSION="$(tr -d '[:space:]' < .nvmrc)"
 NODE_DIR="$ROOT/.tools/node${NODE_VERSION%%.*}"
-if [[ "$("$NODE_DIR/bin/node" -v 2>/dev/null)" != "v$NODE_VERSION" ]]; then
-	case "$(uname -s)" in
-		Darwin) NODE_OS=darwin ;;
-		Linux) NODE_OS=linux ;;
-		*) echo "error: unsupported OS $(uname -s)" >&2; exit 1 ;;
-	esac
-	case "$(uname -m)" in
-		arm64|aarch64) NODE_ARCH=arm64 ;;
-		x86_64) NODE_ARCH=x64 ;;
-		*) echo "error: unsupported architecture $(uname -m)" >&2; exit 1 ;;
-	esac
+if [[ "$("$NODE_DIR/bin/node" -p 'process.version + "-" + process.arch' 2>/dev/null)" != "v$NODE_VERSION-$NODE_ARCH" ]]; then
 	NODE_DIST="node-v$NODE_VERSION-$NODE_OS-$NODE_ARCH"
 	echo "Downloading Node.js v$NODE_VERSION into $NODE_DIR..."
 	rm -rf "$NODE_DIR"
@@ -52,10 +63,21 @@ fi
 
 node -v
 pnpm -v
+
+# Native modules and the downloaded Electron are built for one architecture,
+# and neither pnpm nor `pnpm run electron` notices when that changes. Record
+# the architecture each install was made for, and start clean on a mismatch
+# (or when no record exists yet, since an unrecorded install may be wrong).
+ARCH_MARKER="$ROOT/node_modules/.install-arch"
+if [[ -d node_modules || -d .build/electron ]] && [[ "$(cat "$ARCH_MARKER" 2>/dev/null)" != "$NODE_OS-$NODE_ARCH" ]]; then
+	echo "Existing install is not recorded as $NODE_OS-$NODE_ARCH; removing node_modules and .build/electron..."
+	rm -rf node_modules .build/electron
+fi
 # A node_modules left by an earlier npm install is replaced without an interactive prompt.
 pnpm install --config.confirmModulesPurge=false "$@"
 pnpm run compile
 pnpm run electron
+echo "$NODE_OS-$NODE_ARCH" > "$ARCH_MARKER"
 
 # Electron's setuid sandbox helper must be owned by root with mode 4755,
 # but npm/electron always extracts it owned by the current user.
