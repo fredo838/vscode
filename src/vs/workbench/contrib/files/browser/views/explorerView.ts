@@ -896,7 +896,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 				if (!previousInput && input.length === 1 && this.configurationService.getValue<IFilesConfiguration>().explorer.expandSingleFolderWorkspaces) {
 					await this.tree.expand(input[0]).catch(() => { });
 				}
-				if (Array.isArray(previousInput)) {
+				if (Array.isArray(previousInput) && this.configurationService.getValue<IFilesConfiguration>().explorer.expandAddedFolders) {
 					const previousRoots = new ResourceMap<true>();
 					previousInput.forEach(previousRoot => previousRoots.set(previousRoot.resource, true));
 

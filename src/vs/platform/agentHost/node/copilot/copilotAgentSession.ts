@@ -2297,6 +2297,7 @@ export class CopilotAgentSession extends Disposable {
 	/** Last host-applied values, retained until SDK-native servers return to their inherited defaults. */
 	private readonly _hostMcpServerEnablement = new Map<string, boolean>();
 	private _mcpLaunchConfigurationDirty = false;
+	private _appliedDeniedTools: readonly string[] = [];
 	private readonly _observedMcpEnablementOverrides = new Map<string, boolean>();
 	private readonly _mcpConfiguredEnablement = new Map<string, boolean>();
 	private readonly _mcpObservedEnablementRequestVersions = new Map<string, number>();
@@ -4752,6 +4753,11 @@ export class CopilotAgentSession extends Disposable {
 		return this._controlPlaneDesynchronized;
 	}
 
+	/** The tools the live SDK session was launched without because the chat's `permissions.deny` named them. */
+	get appliedDeniedTools(): readonly string[] {
+		return this._appliedDeniedTools;
+	}
+
 	get appliedDisabledRootMcpServers(): readonly string[] {
 		return this._launchPlan.disabledRootMcpServers ?? [];
 	}
@@ -6841,6 +6847,9 @@ export class CopilotAgentSession extends Disposable {
 					? this._approvalPolicy.resolveSelection(this._getApprovalInputs()).mode
 					: undefined;
 				return this._launchPermissionMode;
+			},
+			setDeniedTools: deniedTools => {
+				this._appliedDeniedTools = deniedTools;
 			},
 			onSessionEvent: event => {
 				if (!this._store.isDisposed) {

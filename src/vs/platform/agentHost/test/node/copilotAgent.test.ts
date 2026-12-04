@@ -358,6 +358,7 @@ function setLiveChatStub(agent: CopilotAgent, sdkSessionId: string, stub: unknow
 	chatSession.topLevelMcpCustomizations ??= () => [];
 	chatSession.mcpServerOwners ??= () => undefined;
 	chatSession.listInstalledPlugins ??= async () => [];
+	(chatSession as { appliedDeniedTools?: readonly string[] }).appliedDeniedTools ??= [];
 	chatEntriesBySdkId(agent).set(sdkSessionId, {
 		chatSession,
 		dispose: () => (stub as { dispose?: () => void }).dispose?.(),
@@ -29023,6 +29024,7 @@ suite('CopilotAgent', () => {
 				canvasRuntimeEnabled: false,
 				appliedAdditionalDirectories: [],
 				appliedDisabledRootMcpServers: [],
+				appliedDeniedTools: [],
 				requiresRestartAfterWorkingDirectoryChange: false,
 				get requiresRestartAfterModelChange(): boolean { return requiresRestartAfterModelChange; },
 				requiresMcpLaunchConfigurationRefresh: false,
@@ -32927,6 +32929,7 @@ suite('CopilotAgent', () => {
 			appliedSnapshot: IActiveClientSnapshot;
 			appliedAdditionalDirectories: readonly URI[];
 			appliedDisabledRootMcpServers: readonly string[];
+			appliedDeniedTools: readonly string[];
 			requiresRestartAfterWorkingDirectoryChange: boolean;
 			requiresMcpLaunchConfigurationRefresh: boolean;
 			requiresControlPlaneResync: boolean;
@@ -32951,6 +32954,7 @@ suite('CopilotAgent', () => {
 				appliedSnapshot: { discoveredAgents: [], additionalRootInstructions: [], tools: [], plugins: [], mcpServers: {} },
 				appliedAdditionalDirectories: additionalDirectories,
 				appliedDisabledRootMcpServers: [],
+				appliedDeniedTools: [],
 				requiresRestartAfterWorkingDirectoryChange: false,
 				requiresMcpLaunchConfigurationRefresh: false,
 				requiresControlPlaneResync: false,
@@ -33026,6 +33030,47 @@ suite('CopilotAgent', () => {
 				checks: [false, true, false].map(changed => ({ tools, changed })),
 				initializationRefreshes: [true],
 			});
+		});
+
+		test('relaunches at the next send when the chat\'s denied tools change, not when they stay equal', async () => {
+			const logService = new RefreshLogService();
+			const { agent, configurationService } = createTestAgentContext(disposables, { copilotClient: new TestCopilotClient([]), logService });
+			const sessionId = 'config-refresh-session';
+			const session = AgentSession.uri('copilotcli', sessionId);
+			const chat = defaultChatUri(session);
+			let deny: string[] = ['bash'];
+			configurationService.getChatEffectiveValue = (() => ({ allow: [], deny })) as IAgentConfigurationService['getChatEffectiveValue'];
+			const current = { ...refreshSessionStub([]), appliedDeniedTools: ['bash'] };
+			const replacement = { ...refreshSessionStub([]), appliedDeniedTools: ['bash', 'powershell'] };
+			setDefaultSessionStub(agent, sessionId, current);
+			let resumes = 0;
+			const internals = agent as unknown as { _resumeSession: () => Promise<CopilotAgentSession> };
+			internals._resumeSession = async () => {
+				resumes++;
+				setDefaultSessionStub(agent, sessionId, replacement);
+				return replacement as unknown as CopilotAgentSession;
+			};
+			try {
+				await agent.chats.sendMessage(chat, 'unchanged', undefined);
+				const beforeChange = resumes;
+				deny = ['powershell', 'bash'];
+				await agent.chats.sendMessage(chat, 'changed', undefined);
+				assert.deepStrictEqual({
+					beforeChange,
+					resumes,
+					oldSends: current.sendCalls,
+					newSends: replacement.sendCalls,
+					refreshes: logService.messages.map(message => message.includes('reason=deniedToolsChanged')),
+				}, {
+					beforeChange: 0,
+					resumes: 1,
+					oldSends: ['unchanged'],
+					newSends: ['changed'],
+					refreshes: [true],
+				});
+			} finally {
+				await disposeAgent(agent);
+			}
 		});
 
 		for (const activity of ['turn', 'subagent'] as const) {

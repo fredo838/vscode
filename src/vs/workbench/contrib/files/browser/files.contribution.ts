@@ -550,6 +550,11 @@ configurationRegistry.registerConfiguration({
 			'description': nls.localize('expandSingleFolderWorkspaces', "Controls whether the Explorer should expand multi-root workspaces containing only one folder during initialization"),
 			'default': true
 		},
+		'explorer.expandAddedFolders': {
+			'type': 'boolean',
+			'description': nls.localize('expandAddedFolders', "Controls whether the Explorer should expand folders that are added to a multi-root workspace. When disabled, added folders appear collapsed."),
+			'default': false
+		},
 		'explorer.sortOrder': {
 			'type': 'string',
 			'enum': [SortOrder.Default, SortOrder.Mixed, SortOrder.FilesFirst, SortOrder.Type, SortOrder.Modified, SortOrder.FoldersNestsFiles],
